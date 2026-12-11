@@ -1,0 +1,21 @@
+# Build directories & generated files
+build/
+out/
+cmake-build-*/
+x64/
+.vs/
+
+# Compiled binaries & archives
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+*.idb
+*.dll
+*.sys
+*.efi
+*.tlog
+*.log
+*.bak*

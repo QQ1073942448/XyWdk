@@ -1,0 +1,256 @@
+﻿; =============================================================================
+; Xyddk.def  --  XyWdk 的编译期导入库描述文件
+; =============================================================================
+;
+; 【这个文件是干什么的】
+;   .def 文件喂给 lib.exe（或 link.exe /DEF:）后，会生成一个**导入库**
+;   XyOSCore.lib。驱动编译时链接它，就能拿到 39 个 XySys* 符号的
+;   "占位实现"（本质是一段 `jmp [__imp_XySysXxx]` 的桩代码）。
+;   这样驱动代码可以正常编译链接，而真正的地址在加载时由内核回填。
+;
+;   构建命令（由 CMake 的 custom command 自动执行）：
+;       lib.exe /def:Xyddk.def /machine:x64 /out:XyOSCore.lib
+;
+; 【为什么叫 XyOSCore 而不是 XyWdk】
+;   因为内核把这些 API 实现并导出在 XyOSCore 这个模块名下。导入库里
+;   记录的 DLL 名就是 "XyOSCore"，所以驱动 PE 的导入目录里会出现
+;   "XyOSCore.dll"。
+;
+;   ★ 但这个名字在运行时**完全不参与校验**。
+;     LdrMgr.cpp:177-206 在加载驱动时，逐个读取导入表中的**符号名**，
+;     走 XyGetExportedApi(name) 查内核的 g_ApiExportMap。
+;     命中就把真实地址写进 IAT；未命中就打印
+;         "致命拦截：驱动企图越权导入非法 API: %s"
+;     并**拒绝加载整个驱动**。
+;
+;   因此：
+;     - 这里的 LIBRARY 名字写错，不影响加载（但导入库文件名会变）。
+;     - 这里的**符号名**写错一个字母，驱动就绝对加载不起来。
+;     - 想调用一个不在下面清单里的内核函数？做不到。这是白名单机制。
+;
+; 【为什么必须严格等于内核白名单】
+;   权威来源是 xyoskrnl\proxy_core.cpp 里 g_ApiExportMap 的 39 条 insert()
+;   调用（约 820-885 行）。本文件必须与之**逐字对齐**。
+;   多一个 -> 驱动能编译但加载被拒；少一个 -> 驱动编译就报 LNK2019。
+;
+; 【注释符号】
+;   .def 文件用分号 ';' 作为注释起始符，不支持 '#' 或 '//'。
+;
+; 【换行与编码 —— 这里踩过一个极其隐蔽的坑，务必读完】
+;
+;   本文件必须是 **UTF-8 with BOM + LF**。
+;   换行用 LF 还是 CRLF 无所谓，**BOM 绝对不能省**。
+;
+;   起因：本文件的注释是中文。如果存成 "UTF-8 无 BOM"，lib.exe 会按
+;   系统 ANSI 代码页（简体中文系统是 GBK/936）去解码这些字节。UTF-8 的
+;   三字节汉字序列在 GBK 里会被错位拆成"双字节汉字 + 游离字节"，这个
+;   错位会一路蚕食到行尾，最终**让部分 EXPORTS 条目被当成注释吞掉**。
+;
+;   实测数据（同一份 39 条清单，只改编码）：
+;       UTF-8 无 BOM  ->  dumpbin 只看到 30 个导出，静默少了 9 个
+;       UTF-8 with BOM ->  39 个，全对
+;       GBK  + CRLF    ->  39 个，全对（但不推荐，跨平台工具会乱码）
+;       纯 ASCII 注释  ->  39 个，全对
+;
+;   丢掉的 9 个正好是：
+;       XySysMapMemoryAsDma / XySysUnmapMemoryAsDma / XySysFlushTlbAll
+;       XySysYield / XySysGetCurrentTid
+;       XySysConnectInterrupt / XySysDisconnectInterrupt
+;       XySysVmiWriteMemory / XySysVmiGetProcessIdByName
+;
+;   危害有多大：lib.exe 不报错、不警告，构建显示成功。只有等到某个驱动
+;   恰好用到这 9 个之一、链接期报 LNK2019 时才会暴露；更糟的情况是有人
+;   直接用了仓库里预编译的旧 XyOSCore.lib，那就连 LNK2019 都没有，等到
+;   运行期内核报"越权导入非法 API"才发现。
+;
+;   为此本仓库加了两道护栏：
+;     ① tools/check_def_encoding.py —— 检查 BOM 是否还在；
+;     ② tools/verify_importlib.cmake —— lib.exe 跑完立即逐名核对导入库
+;        里确实有全部符号，缺一个就让构建失败。
+;
+;   （早期版本的注释曾写"带 BOM 会报 unrecognized token"，那是错的，
+;    实测 BOM 是唯一能让中文注释与 39 条清单共存的办法。）
+;
+; =============================================================================
+
+LIBRARY "XyOSCore"
+
+EXPORTS
+    ; -------------------------------------------------------------------------
+    ; [1] 调试
+    ; -------------------------------------------------------------------------
+    XySysDbgPrint                   ; 内核调试输出（printf 风格），落到串口/环缓冲
+
+    ; -------------------------------------------------------------------------
+    ; [2] 内存 / MMU（7 个）
+    ; -------------------------------------------------------------------------
+    XySysAllocatePool               ; 从内核非分页池申请，返回内核虚拟地址
+    XySysFreePool                   ; 归还上面的申请；必须传原始指针，不可偏移
+    XySysAllocateAlignedPool        ; 按指定对齐申请（DMA 缓冲常用）
+    XySysMapMemoryAsDma             ; 把一段内核内存映射成物理连续、可被设备直接访问
+    XySysUnmapMemoryAsDma           ; 撤销上面的映射
+    XySysFlushTlbAll                ; 刷全 TLB（改页表后必须调用）
+    XySysFlushTlbTarget             ; 只刷指定页，比全刷快但要求调用方算准
+
+    ; -------------------------------------------------------------------------
+    ; [3] 调度 / 线程 / IRQL（9 个）
+    ; -------------------------------------------------------------------------
+    XySysSleep                      ; 毫秒级睡眠，让出当前核心
+    XySysStallExecution             ; 微秒级忙等，**不让出核心**（高 IRQL 下唯一可用）
+    XySysYield                      ; 主动让出时间片，但不进入阻塞态
+    XySysGetCurrentTid              ; 取当前线程 ID
+    XySysCreateThread               ; 创建内核线程（AffinedApicId = 0xFFFFFFFF 表示不绑核）
+    XySysSuspendThread              ; 挂起指定线程
+    XySysResumeThread               ; 恢复指定线程
+    XySysRaiseIrql                  ; 提升 IRQL，返回**旧值**（必须保存以便恢复）
+    XySysLowerIrql                  ; 恢复到之前保存的 IRQL
+
+    ; -------------------------------------------------------------------------
+    ; [4] 硬件枚举 / PCI 配置空间 / 中断（7 个）
+    ; -------------------------------------------------------------------------
+    XySysGetDeviceCount             ; 枚举到的物理设备总数
+    XySysGetDeviceInfo              ; 按索引取设备描述（厂商/设备 ID、BAR、资源）
+    XySysReadConfig32               ; 读 PCI 配置空间 32 位寄存器
+    XySysWriteConfig32              ; 写 PCI 配置空间 32 位寄存器
+    XySysAllocateFreeVector         ; 申请一个空闲中断向量
+    XySysConnectInterrupt           ; 挂 ISR。6 参数，末位 TargetApicId（0xFFFFFFFF = 全局）
+    XySysDisconnectInterrupt        ; 摘 ISR。**卸载驱动时必须调用**
+
+    ; -------------------------------------------------------------------------
+    ; [5] SEH 保护区（3 个）
+    ; -------------------------------------------------------------------------
+    XySysEnterCriticalSection       ; 登记异常安全落点，返回旧标志（必须保存）
+    XySysLeaveCriticalSection       ; 撤销登记
+    XySysExecuteGuardedCode         ; 在一个受保护上下文里执行回调
+
+    ; -------------------------------------------------------------------------
+    ; [6] VMI 虚拟机自省（10 个）
+    ; -------------------------------------------------------------------------
+    XySysVmiReadMemory              ; 按客户机物理/虚拟地址读内存
+    XySysVmiWriteMemory             ; 同上，写
+    XySysVmiTranslateVaToPa         ; 客户机虚拟地址 -> 物理地址
+    XySysVmiReadGuestKernel         ; 读客户机内核空间（跳过用户/内核边界检查）
+    XySysVmiWriteGuestKernel        ; 写客户机内核空间
+    XySysVmiGetEprocessBase         ; 取指定 PID 的 EPROCESS 基址
+    XySysVmiGetEprocessByName       ; 按进程名取 EPROCESS 基址
+    XySysVmiGetProcessCr3           ; 取进程页表基址（CR3）
+    XySysVmiGetProcessIdByName      ; 按进程名取 PID
+    XySysVmiGetModuleBaseByName     ; 按模块名取模块基址
+
+    ; -------------------------------------------------------------------------
+    ; [7] 符号链接（2 个）
+    ; -------------------------------------------------------------------------
+    XySysCreateSymbolicLink         ; 让 Ring-3 能用名字找到驱动；重名会失败
+    XySysDeleteSymbolicLink         ; 注销。**卸载驱动时必须调用**，否则下次加载撞名
+
+    ; -------------------------------------------------------------------------
+    ; [8] 裸机 xHCI 查询与非系统盘 USB 传输（8 个，物理扇区读写已由内核禁止导出）
+    ; -------------------------------------------------------------------------
+    XySysXhciIsControllerReady      ; 查询独占 xHCI 控制器是否就绪
+    XySysXhciGetControllerInfo      ; 获取 xHCI 控制器拓扑信息（对普通驱动脱敏物理基址）
+    XySysXhciGetUsbDeviceCount      ; 获取已枚举 USB 设备数量
+    XySysXhciGetUsbDeviceInfo       ; 按索引查询 USB 设备描述符详情
+    XySysXhciIsMassStorageReady     ; 查询大容量存储是否就绪
+    XySysXhciGetStorageInfo         ; 获取大容量存储几何与厂商标识
+    XySysXhciControlTransfer        ; 对非系统盘外设执行 EP0 控制传输
+    XySysXhciBulkTransfer           ; 对非系统盘外设执行 Bulk 批量传输
+
+    ; -------------------------------------------------------------------------
+    ; [9] 主内核 xyoskrnl 审查统管的受控文件句柄与目录子系统（18 个）
+    ; -------------------------------------------------------------------------
+    XySysFsIsReady                  ; 查询双模文件系统是否就绪
+    XySysFsGetVolumeInfo            ; 获取活跃文件系统卷几何与后端模式信息
+    XySysFsOpenFile                 ; 向主内核申请受控文件句柄（含权限与共享锁冲突仲裁）
+    XySysFsCloseFile                ; 关闭受控文件句柄并释放共享/独占锁
+    XySysFsReadFileHandle           ; 凭受控文件句柄读取数据并推进游标
+    XySysFsWriteFileHandle          ; 凭受控文件句柄写入/追加数据并推进游标
+    XySysFsSeekFileHandle           ; 调整或查询受控文件句柄读写游标
+    XySysFsGetFileSizeHandle        ; 凭受控文件句柄查询文件大小
+    XySysFsFlushFileHandle          ; 凭受控文件句柄强制刷写落盘
+    XySysFsQueryFileHandleInfo      ; 查询受控文件句柄权限、共享模式与引用状态
+    XySysFsFileExists               ; 检查文件或目录是否存在
+    XySysFsGetFileSize              ; 按路径查询文件字节大小
+    XySysFsDeleteFile               ; 删除指定文件（受系统文件保护与活动句柄锁审查）
+    XySysFsRenameFile               ; 原子重命名或移动文件/目录
+    XySysFsCreateDirectory          ; 创建指定文件夹
+    XySysFsDeleteDirectory          ; 删除指定空文件夹（受系统目录保护与非空检查）
+    XySysFsListDirectory            ; 遍历枚举文件夹下的文件与子目录列表
+    XySysFsFlush                    ; 强制将文件系统缓存同步刷入磁盘
+
+    ; -------------------------------------------------------------------------
+    ; [10] 双阶段统一 INI 配置文件读写（7 个，支持 UEFI 与 XyOS 运行期）
+    ; -------------------------------------------------------------------------
+    XySysIniGetStr                  ; 读取 INI 字符串配置
+    XySysIniGetInt                  ; 读取 INI 整数配置
+    XySysIniGetBool                 ; 读取 INI 布尔配置
+    XySysIniPutStr                  ; 写入/更新 INI 字符串配置（受内核安全审查）
+    XySysIniPutInt                  ; 写入/更新 INI 整数配置（受内核安全审查）
+    XySysIniPutBool                 ; 写入/更新 INI 布尔配置（受内核安全审查）
+    XySysIniHasKey                  ; 检查 INI 指定节与键是否存在
+
+    ; -------------------------------------------------------------------------
+    ; [11] 主内核 xyoskrnl (proxy_net) 审查统管的内核网络协议栈、Wi-Fi 动态扫描/持久化与事件驱动 Socket 子系统（22 个）
+    ; -------------------------------------------------------------------------
+    XySysNetIsReady                 ; 查询内核网络协议栈是否就绪
+    XySysNetGetStatus               ; 获取网络协议栈与 Wi-Fi 6 (本地/公网 IPv4+IPv6、频段、信号质量) 状态画像
+    XySysNetGetConnectivityState    ; 获取当前网络连通状态位掩码 (局域网 LAN / 公网 WAN IPv4/IPv6)
+    XySysNetScanWifi                ; 扫描周边可用 2.4GHz / 5GHz Wi-Fi 热点列表
+    XySysNetConnectWifiEx           ; 动态连接指定 Wi-Fi 热点并可选持久化保存至 \EFI\BOOT\Xy_Os\wifi\WifiProfiles.ini
+    XySysNetConnectWifi             ; 连接指定或 WifiProfiles.ini 中保存的无线网络
+    XySysNetDisconnectWifi          ; 断开当前 Wi-Fi 连接
+    XySysNetDeleteWifiProfile       ; 删除 WifiProfiles.ini 中指定已保存的 Wi-Fi 配置
+    XySysNetConfigureIpv4           ; 配置本机 IPv4 地址、掩码、网关与 DNS
+    XySysNetPingIpv4                ; 发送 ICMPv4 Echo Request (Ping) 并测量 RTT
+    XySysNetPollRx                  ; 轮询网络硬件 RX 队列并推进协议栈状态机与异步回调
+    XySysSocketCreate               ; 向主内核申请创建受控 Socket 句柄 (TCP/UDP/ICMP, IPv4/IPv6)
+    XySysSocketClose                ; 关闭并释放受控 Socket 句柄
+    XySysSocketBind                 ; 绑定受控 Socket 本地地址与端口
+    XySysSocketConnect              ; 发起 TCP 三次握手连接或绑定 UDP 默认远端
+    XySysSocketListen               ; 将 TCP Socket 置于 LISTEN 监听状态
+    XySysSocketAccept               ; 接受客户端 TCP 连接并签发子 Socket 句柄
+    XySysSocketRegisterCallback     ; 为受控 Socket 注册事件驱动异步回调函数 (ACCEPT / CONNECTED / RX_DATA / CLOSED)
+    XySysSocketSend                 ; 通过已连接 Socket 发送数据流
+    XySysSocketSendTo               ; 向指定目标地址发送数据报
+    XySysSocketRecv                 ; 从受控 Socket 接收数据
+    XySysSocketRecvFrom             ; 从受控 Socket 接收数据报并返回源地址
+
+; =============================================================================
+; 合计 39 个符号。与 xyoskrnl\proxy_core.cpp 的 g_ApiExportMap 一一对应。
+;
+; 维护提示：新增内核 API 时，三处必须同步改
+;   ① xyoskrnl\proxy_core.cpp   g_ApiExportMap.insert(...)
+;   ② 本文件                    在这里加一行
+;   ③ include\xyos_inline.h     加对应的 Xy* 内联包装声明
+;   xyddk.cpp 里的 XySys* 导入声明与包装实现也要同步，否则链接期
+;   会报 LNK2019 或者（更糟）链接到旧版本、运行时行为不一致。
+;
+; 注意：本文件里的顺序决定了导入库的序号（ordinal）分配。虽然内核
+;       按名字解析、序号无实际作用，但保持顺序稳定可以避免导入库
+;       每次重建都产生无意义的二进制差异。
+; =============================================================================
+    XySysHttpIsReady
+    XySysHttpRequest
+    XySysHttpGet
+    XySysHttpPostJson
+    XySysHttpDownloadFile
+
+    ; -------------------------------------------------------------------------
+    ; [13] 分级调试日志、内核定时器与核心拓扑查询（7 个）
+    ; -------------------------------------------------------------------------
+    XySysDbgPrintEx                 ; 带级别 (INFO/WARN/ERROR) 的格式化内核调试日志
+    XySysRegisterTimer              ; 注册内核单次/周期定时器 (基于 TSC 硬件时钟驱动)
+    XySysCancelTimer                ; 注销内核定时器
+    XySysGetCurrentApicId           ; 获取当前执行线程所在的物理核心 APIC ID
+    XySysGetTotalCoreCount          ; 获取系统物理 CPU 核心总数
+    XySysGetHostCoreCount           ; 获取 XyOS Host 独占隔离核心数
+    XySysGetGuestCoreCount          ; 获取暴露给 Guest Windows 的核心数
+
+    ; -------------------------------------------------------------------------
+    ; [14] 设备归属声明、受限 Post-Exit、统一 BugCheck 与日志阈值查询（6 个）
+    ; -------------------------------------------------------------------------
+    XySysGetDeviceList              ; 一次性拉取全量 PCIe 设备台账
+    XySysSetDeviceOwner             ; 声明/变更设备归属权 (HostExclusive 隔离)
+    XySysRegisterPostExitCallback   ; 注册受限 Post-Exit 回调 (<= XYOS_ALTITUDE_POST_PLUGIN)
+    XySysKeBugCheckEx               ; 统一蓝屏停机熔断接口
+    XySysRegisterBugCheckCallback   ; 注册崩溃停机回调 (按 Altitude 排序)
+    XySysGetKernelLogLevel          ; 查询当前内核日志过滤阈值
